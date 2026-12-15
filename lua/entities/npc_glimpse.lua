@@ -4,7 +4,7 @@
 -- While seen by a player, the glimpse will deplete player's health. (psychic damage)
 -- If touched by a player, player will be killed (dissolved) if glimpse_lethal_touch is set to 1 
 --
--- SergDS (C) 2024
+-- Copyright (c) 2024-2026 SergDS
 
 AddCSLuaFile()
 
@@ -16,7 +16,6 @@ ENT.AutomaticFrameAdvance = true
 -- Common
 local LoseTargetDist = 3000
 local SearchRadius = 2000
-local screenSpaceFOVMagicNumber = 0.37 -- Boo! Magic! Which probably breaks on non 16:9 aspect ratios, soo TODO: Make a CVar
 --
 
 -- CVars
@@ -33,8 +32,39 @@ local glimpse_damage_rate_viewangle_multiplier = CreateConVar("glimpse_damage_ra
 local glimpse_expensive_ispointseen = CreateConVar("glimpse_expensive_ispointseen", "1", {FCVAR_GAMEDLL, FCVAR_REPLICATED, FCVAR_ARCHIVE}, "More accurate (and less strict) point visibility check. 1 by default, assuming your Core 2 Duo (or whatever ancient cpu gmod wiki believes you have) can handle extra square root calculation per frame.")
 --
 
+local glimpse_players = {}
+
 if CLIENT then
     killicon.Add("npc_glimpse", "materials/glimpse/glimpse.png", color_white)
+end
+
+if SERVER then
+    util.AddNetworkString("PlayerScreenAspectRatio")
+    local PlayerScreenAspectRatioReceived = function( len, ply )
+        local aspect_ratio = net.ReadFloat()
+
+        glimpse_players[ply:SteamID64()] = aspect_ratio
+    end
+    net.Receive("PlayerScreenAspectRatio", PlayerScreenAspectRatioReceived)
+else
+    local PlayerScreenAspectRatioReceived = function( len, ply )
+        net.Abort()
+        net.Start("PlayerScreenAspectRatio")
+        net.WriteFloat(ScrW()/ScrH())
+        net.SendToServer()
+    end
+    net.Receive("PlayerScreenAspectRatio", PlayerScreenAspectRatioReceived)
+end
+
+function PlayerAspectRatio(ply)
+    if glimpse_players[ply:SteamID64()] then
+        return glimpse_players[ply:SteamID64()]
+    else
+        -- ooh a new player? send us ur aspect ratio, rq
+        net.Start("PlayerScreenAspectRatio")
+        net.Send(ply)
+        return 1.778 -- HACK: but, until we receive player's ratio to calculate fov, use a 16:9 to approximate. Shouldn't be a *big* problem.
+    end
 end
 
 function ENT:dPrint(msg, func, tracelevel)
@@ -62,6 +92,7 @@ function ENT:Initialize()
     self.targetPly = nil -- TODO: Unused. Remove.
     self.prevNode = Vector(0,0,0)
     self.curNode = Vector(0,0,0)
+    self.lastNodesTried = {}
     self.failedLastSearch = false
     self.failedLastSearch2 = false
     self.stareTimer = glimpse_staretime:GetFloat()
@@ -70,6 +101,10 @@ function ENT:Initialize()
     self.dmgTimer = glimpse_damage_rate:GetFloat() -- Damage every this seconds.
     self.damage = glimpse_damage:GetInt()
 
+--     if SERVER  then
+--         net.Start("PlayerScreenAspectRatio")
+--         net.Broadcast()
+--     end
 
     self.isVisible = true
 end
@@ -108,20 +143,24 @@ function ENT:Think() -- cogito ergo sum
     end
     -- React to health.
     if (self:Health() <= 0 and !glimpse_immortal:GetBool()) then
-        self:Remove()
+        if SERVER then
+            self:Remove()
+        end
     end
     local stareTimeModified = false
-    if (self.isVisible) then -- Damage players with eyes, seeing us.
+    if (self.isVisible) and SERVER then -- Damage players with eyes, seeing us.
         local ply = player.GetAll()
         for _, v in pairs(ply) do
-            local glimpseAndMeLookinAngle = VecAngle2D((self:GetPos() - v:GetPos()), v:GetAimVector())
-            if v:IsLineOfSightClear(self) and glimpseAndMeLookinAngle < v:GetFOV() - v:GetFOV() * screenSpaceFOVMagicNumber then
+            local glimpseAndMeLookinAngle = VecAngle2D((self:GetPos() + drawOffset - v:EyePos()):GetNormalized(), v:GetAimVector())
+            local tfov = 2 * math.deg(math.atan(math.tan(math.rad(v:GetFOV() / 2)) * (PlayerAspectRatio(v)/(4/3)))) / 2
+            local tr = util.TraceLine({start = v:EyePos(), endpos = self:GetPos() + drawOffset, filter = {self, v}})
+            if !tr.Hit and glimpseAndMeLookinAngle < tfov then
                 if self.dmgTimer > 0 then
                     if glimpse_damage_rate_viewangle_multiplier:GetFloat() > 0 then
                         if SERVER then
-                            -- self:dPrint("ViewAngle Psychic damage to player: " .. (((v:GetFOV() - v:GetFOV() * screenSpaceFOVMagicNumber) - glimpseAndMeLookinAngle) * glimpse_damage_rate_viewangle_multiplier:GetFloat()), "Think", 2)
+                            -- self:dPrint("ViewAngle Psychic damage to player: " .. ((tfov - glimpseAndMeLookinAngle) * glimpse_damage_rate_viewangle_multiplier:GetFloat()), "Think", 2)
                         end
-                        self.dmgTimer = self.dmgTimer - FrameTime() * (((v:GetFOV() - v:GetFOV() * screenSpaceFOVMagicNumber) - glimpseAndMeLookinAngle) * glimpse_damage_rate_viewangle_multiplier:GetFloat()) -- damage rate should depend on view angle
+                        self.dmgTimer = self.dmgTimer - FrameTime() * ((tfov - glimpseAndMeLookinAngle) * glimpse_damage_rate_viewangle_multiplier:GetFloat()) -- damage rate should depend on view angle
                     else
                         self.dmgTimer = self.dmgTimer - FrameTime()
                     end
@@ -199,7 +238,7 @@ function ENT:OnStuck()
 end
 
 function ENT:OnContact(e)
-    if (e:IsPlayer() and glimpse_lethal_touch:GetBool()) then
+    if (e:IsPlayer() and glimpse_lethal_touch:GetBool()) and SERVER then
         self.stareTimer = 0 -- Instantly migrate to a new place.
         local dmg = DamageInfo() -- Create a server-side damage information class
         dmg:SetDamage(10000)
@@ -277,9 +316,17 @@ local function isPointSeen(point)
         if (IsValid(ply) and ply:Alive() and ply:IsLineOfSightClear(point) and !glimpse_expensive_ispointseen:GetBool()) then
             return true
         end
-        if (glimpse_expensive_ispointseen:GetBool() and IsValid(ply) and ply:Alive() and ply:IsLineOfSightClear(point)) then
-            local glimpseAndMeLookinAngle = VecAngle2D((point - ply:GetPos()), ply:GetAimVector())
-            if glimpseAndMeLookinAngle < ply:GetFOV() - ply:GetFOV() * screenSpaceFOVMagicNumber then
+        local tr = util.TraceLine({start = ply:EyePos(), endpos = point, filter = table.Add({ply}, ents.FindByClass("npc_glimpse"))})
+        if glimpse_debug:GetInt() >= 1 then
+            debugoverlay.Line(tr.StartPos, tr.HitPos, 5)
+            if tr.Hit then
+                debugoverlay.Cross(tr.HitPos, 4, 5, Color(255,0,0))
+            end
+        end
+        if (glimpse_expensive_ispointseen:GetBool() and IsValid(ply) and ply:Alive() and !tr.Hit) then
+            local glimpseAndMeLookinAngle = VecAngle2D((point - ply:EyePos()), ply:GetAimVector())
+            local tfov = 2 * math.deg(math.atan(math.tan(math.rad(ply:GetFOV() / 2)) * (PlayerAspectRatio(ply)/(4/3)))) / 2
+            if glimpseAndMeLookinAngle < tfov then
                 return true
             end
         end
@@ -303,7 +350,7 @@ end
 
 function ENT:FindStandSpot(mypos, from) -- from is not always mypos!
     local tStart = SysTime()
-    local areas = navmesh.Find(from, 5000, 16000, 16000)
+    local areas = navmesh.Find(from, 7000, 16000, 16000)
     -- Debug counters
     local dbg_cnt = 0
     local dbg_seennum = 0
@@ -314,6 +361,9 @@ function ENT:FindStandSpot(mypos, from) -- from is not always mypos!
     for _, area in pairs(areas) do
         dbg_cnt = dbg_cnt + 1
         local dist = (mypos - area:GetCenter()):LengthSqr()
+        if table.HasValue(self.lastNodesTried, area:GetCenter()) then
+            continue
+        end
         if (!isPointSeen(area:GetCenter() + drawOffset) and navmesh.GetNavArea(mypos, 1000) != area and dist > 400000 and self:DistToAnotherGlimpse(area:GetCenter()) > 400000) then
             if self.prevNode != nil then
                 if (self.prevNode == area) then
@@ -370,14 +420,16 @@ function ENT:RunBehaviour()
         if (iterSinceYield >= 20) then
             self:dPrint("Thought for too long. Defusing myself!", "RunBehaviour", 1)
             PrintMessage(HUD_PRINTTALK, "Glimpse[".. self:GetCreationID() .."] was removed, because of an infinite loop! Try a better place to spawn, or generate a navmesh if missing!")
-            self:Remove()
+            if SERVER then
+                self:Remove()
+            end
             return
         end
         self.isVisible = false
 		self:StartActivity( ACT_WALK )
         self:SetCollisionGroup(COLLISION_GROUP_WORLD)
         self.loco:SetJumpHeight(1000)
-		self.loco:SetDesiredSpeed(500)
+		self.loco:SetDesiredSpeed(700)
         self.loco:SetAcceleration(10000)
         self.loco:SetDeceleration(10000)
         local refpoint = nil
@@ -391,6 +443,10 @@ function ENT:RunBehaviour()
             refpoint = self:GetPos()
         end
         local pos = self:FindStandSpot(self:GetPos(), refpoint)
+        if table.HasValue(self.lastNodesTried, pos) then
+            self:dPrint("Skip tried point!", "RunBehaviour", 1)
+            continue
+        end
         if (pos != nil and !self.failedLastSearch2) then
             self:dPrint("found unseen point! Moving!", "RunBehaviour", 1)
             self.failedLastSearch = false
@@ -419,19 +475,23 @@ function ENT:RunBehaviour()
         if isPointSeen(self:GetPos()) then
             self:dPrint("Not appearing in a seen point! Finding AGAIN!", "RunBehaviour", 1)
             iterSinceYield = iterSinceYield + 1
+            table.insert(self.lastNodesTried, pos)
             continue
         end
         if (self:IsSpaceOccupied(self:GetPos())) then
             self:dPrint("Somebody is here. Moving away!", "RunBehaviour", 1)
             iterSinceYield = iterSinceYield + 1
+            table.insert(self.lastNodesTried, pos)
             continue
         end
         if (self:DistToAnotherGlimpse(self:GetPos()) < 400000) then
             self:dPrint("My bro is here! Moving away!", "RunBehaviour", 1)
             iterSinceYield = iterSinceYield + 1
+            table.insert(self.lastNodesTried, pos)
             continue
         end
         self:dPrint("Move complete! Checks passed! Appearing!", "RunBehaviour", 1)
+        self.lastNodesTried = {}
         self.stareTimer = glimpse_staretime:GetFloat()
         self:StartActivity( ACT_IDLE )
         self:SetCollisionGroup(COLLISION_GROUP_NPC)
